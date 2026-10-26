@@ -18,9 +18,26 @@
  * re-encodes to JPG on upload so every image is guaranteed to actually
  * render in a normal browser `<img>` tag, regardless of what format the
  * admin's phone or camera originally captured it in.
+ *
+ * — Required environment variables —
+ *  MONGO_URI                                   MongoDB connection string
+ *  JWT_SECRET                                  Long random string (32+ chars) — server refuses to start without it
+ *  CLOUDINARY_CLOUD_NAME / _API_KEY / _API_SECRET
+ *  INVITE_CODE                                 Code needed to create a new admin account.
+ *                                              If it is NOT set, sign-ups are disabled.
+ * — Optional —
+ *  GMAIL_USER, GMAIL_PASS                      Password-reset emails
+ *  ALLOWED_ORIGINS                             Comma-separated extra sites allowed to call the
+ *                                              admin API from a browser (public GET routes are
+ *                                              always readable cross-origin)
+ *  RENDER_EXTERNAL_URL, PORT, NODE_ENV
+ *
+ * — New npm packages needed —  npm install helmet express-rate-limit
  */
 
 'use strict';
+
+require('dotenv').config();
 
 const express     = require('express');
 const mongoose    = require('mongoose');
@@ -32,14 +49,13 @@ const jwt         = require('jsonwebtoken');
 const crypto      = require('crypto');
 const nodemailer  = require('nodemailer');
 const cron        = require('node-cron');
+const helmet      = require('helmet');
+const rateLimit   = require('express-rate-limit');
 const cloudinary  = require('cloudinary').v2;
-require('dotenv').config();
 
-const JWT_SECRET  = process.env.JWT_SECRET  || 'change-this-secret-in-production';
-const INVITE_CODE = (process.env.INVITE_CODE || 'MAKENI-2025').toUpperCase();
-
-const app  = express();
-const PORT = process.env.PORT || 3000;
+const app     = express();
+const PORT    = process.env.PORT || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
 
 
 /* ═══════════════════════════════════════════════
@@ -53,6 +69,103 @@ if (!process.env.MONGO_URI) {
 if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
   console.error('❌ Missing Cloudinary env vars — set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET');
   process.exit(1);
+}
+
+// No fallback secret any more: a hard-coded default would let anyone who
+// knows it forge an admin login token.
+const JWT_SECRET = process.env.JWT_SECRET || '';
+if (!JWT_SECRET) {
+  console.error('❌ Missing JWT_SECRET — generate one with: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'hex\'))"');
+  process.exit(1);
+}
+if (JWT_SECRET.length < 32) {
+  console.warn('⚠️  JWT_SECRET is short — use at least 32 random characters.');
+}
+
+// No default invite code any more. If it is not set, nobody can sign up.
+const INVITE_CODE = (process.env.INVITE_CODE || '').trim().toUpperCase();
+if (!INVITE_CODE) {
+  console.warn('⚠️  INVITE_CODE is not set — new admin sign-ups are DISABLED until you set it.');
+}
+
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+process.on('unhandledRejection', reason => {
+  console.error('Unhandled promise rejection:', reason);
+});
+
+
+/* ═══════════════════════════════════════════════
+   SMALL HELPERS
+═══════════════════════════════════════════════ */
+const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
+const isObjectId = v => typeof v === 'string' && OBJECT_ID_RE.test(v);
+
+// Cleans a string: must be a string, control characters removed,
+// HTML tags stripped, trimmed, length-capped. Anything else becomes ''.
+function cleanText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/<[a-zA-Z\/!?][^>]*>?/g, '')
+    .trim()
+    .slice(0, max);
+}
+
+// Used on the way OUT for text that visitors wrote (discussions, visits)
+// so a malicious submission can't run script inside the admin dashboard.
+function stripTagsOut(value) {
+  return typeof value === 'string' ? value.replace(/<[a-zA-Z\/!?][^>]*>?/g, '') : value;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function toFiniteNumber(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return NaN;
+  if (typeof value === 'string' && value.trim() === '') return NaN;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function normalizeEmail(value) {
+  if (typeof value !== 'string') return '';
+  const e = value.trim().toLowerCase();
+  return e.length <= 254 && EMAIL_RE.test(e) ? e : '';
+}
+
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 128; // bcrypt only uses the first 72 bytes anyway
+
+// Constant-time comparison for secrets such as the invite code
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+// Keeps client-supplied audit details small and plain (no nested
+// objects of unlimited size, no keys MongoDB would reject).
+function safeDetails(input, depth = 0) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input) || depth > 2) return {};
+  const out = {};
+  let count = 0;
+  for (const [rawKey, val] of Object.entries(input)) {
+    if (count >= 20) break;
+    const key = String(rawKey).replace(/^\$+/, '').replace(/\./g, '_').slice(0, 40);
+    if (!key) continue;
+    if (typeof val === 'string')                          out[key] = cleanText(val, 300);
+    else if (typeof val === 'number' && Number.isFinite(val)) out[key] = val;
+    else if (typeof val === 'boolean' || val === null)    out[key] = val;
+    else if (val && typeof val === 'object' && !Array.isArray(val)) out[key] = safeDetails(val, depth + 1);
+    count++;
+  }
+  return out;
 }
 
 
@@ -96,16 +209,34 @@ async function uploadImageBuffers(files, folder) {
   return urls;
 }
 
-// Best-effort Cloudinary delete — never throws. Only touches URLs that
-// actually point at our Cloudinary account; anything else (old local
-// /uploads/... paths left over from before this migration) is ignored.
+// Works out the Cloudinary public_id (e.g. "makeni-central/events/abc123")
+// from a stored secure_url. Returns null for anything that is not one of
+// OUR images, so this can never be used to delete someone else's assets.
+//
+// NOTE: the previous version took only the LAST folder name from the URL
+// ("events/abc123" instead of "makeni-central/events/abc123"), so
+// Cloudinary never found the image and deletes silently did nothing —
+// images piled up in your Cloudinary account forever.
+function cloudinaryPublicId(imageUrl) {
+  if (typeof imageUrl !== 'string') return null;
+  const prefix = `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/image/upload/`;
+  if (!imageUrl.startsWith(prefix)) return null;
+
+  let rest = imageUrl.slice(prefix.length).split('?')[0];
+  rest = rest.replace(/^v\d+\//, '');       // strip version segment
+  rest = rest.replace(/\.[a-z0-9]+$/i, ''); // strip file extension
+  try { rest = decodeURIComponent(rest); } catch (e) { return null; }
+
+  return rest.startsWith('makeni-central/') ? rest : null;
+}
+
+// Best-effort Cloudinary delete — never throws. Anything that isn't
+// one of our Cloudinary images (e.g. old local /uploads/... paths left
+// over from before the migration) is ignored.
 async function deleteCloudinaryImage(imageUrl) {
   try {
-    if (!imageUrl || !imageUrl.includes('res.cloudinary.com')) return;
-    const parts    = imageUrl.split('/');
-    const filename = parts[parts.length - 1].split('.')[0];
-    const folder   = parts[parts.length - 2];
-    const publicId = `${folder}/${filename}`;
+    const publicId = cloudinaryPublicId(imageUrl);
+    if (!publicId) return;
     await cloudinary.uploader.destroy(publicId);
   } catch (err) {
     console.warn('⚠️  Cloudinary delete failed:', err.message);
@@ -125,28 +256,55 @@ const memoryStorage = multer.memoryStorage();
 // the Photos app usually report HEIC files with one of the mimetypes
 // below, but mimetype sniffing for HEIC is notoriously inconsistent
 // across browsers/OSes — some report 'application/octet-stream' — so
-// we also fall back to checking the file extension.
+// we also fall back to checking the file extension. The real file
+// contents are then checked again (see verifyUploadedImages) because
+// both of those are supplied by the browser and can be faked.
 const IMAGE_MIME_TYPES = [
   'image/jpeg', 'image/png', 'image/webp',
   'image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence',
 ];
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'];
-const IMAGE_FILTER_ERROR = 'Only JPG, PNG, WEBP, and HEIC/HEIF (iPhone) images are allowed';
+const IMAGE_FILTER_ERROR  = 'Only JPG, PNG, WEBP, and HEIC/HEIF (iPhone) images are allowed';
+const IMAGE_CONTENT_ERROR = 'One or more files are not real JPG, PNG, WEBP, or HEIC/HEIF images';
 
 function imageFileFilter(req, file, cb) {
   const ext = path.extname(file.originalname || '').toLowerCase();
   const mimeOk = IMAGE_MIME_TYPES.includes(file.mimetype);
   const extOk  = IMAGE_EXTENSIONS.includes(ext);
   if (!mimeOk && !extOk) {
-    return cb(new Error(IMAGE_FILTER_ERROR));
+    const err = new Error(IMAGE_FILTER_ERROR);
+    err.code = 'INVALID_FILE_TYPE';
+    return cb(err);
   }
   cb(null, true);
+}
+
+// Looks at the first bytes of the file to confirm it really is an image.
+const HEIC_BRANDS = ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1'];
+function detectImageType(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'jpg';
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))) return 'png';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp' &&
+      HEIC_BRANDS.includes(buf.subarray(8, 12).toString('ascii').toLowerCase())) return 'heic';
+  return null;
+}
+
+// Runs right after multer. Files only exist in memory, so rejecting is
+// as simple as answering with an error.
+function verifyUploadedImages(req, res, next) {
+  const files = req.files || (req.file ? [req.file] : []);
+  if (files.some(f => !detectImageType(f.buffer))) {
+    return res.status(400).json({ error: IMAGE_CONTENT_ERROR });
+  }
+  next();
 }
 
 const uploadEventPoster = multer({
   storage: memoryStorage,
   fileFilter: imageFileFilter,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 }, // 5MB
 });
 
 const uploadRecapImages = multer({
@@ -158,16 +316,117 @@ const uploadRecapImages = multer({
 const uploadGalleryPhoto = multer({
   storage: memoryStorage,
   fileFilter: imageFileFilter,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 }, // 5MB
 });
 
 
 /* ═══════════════════════════════════════════════
-   MIDDLEWARE
+   SECURITY MIDDLEWARE
 ═══════════════════════════════════════════════ */
-app.use(cors());
-app.use(express.json());
-app.use(express.static(path.join(__dirname)));
+
+// Render sits behind a reverse proxy — needed so rate limiting and the
+// audit log see the visitor's real IP instead of the proxy's.
+app.set('trust proxy', 1);
+
+// Security headers (HSTS, nosniff, clickjacking protection, no X-Powered-By…).
+// CSP is OFF for now because the dashboard pages likely use inline
+// scripts/styles; turning it on blind would break them.
+app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
+
+// CORS — the dashboard is served by this same server, so it needs no CORS.
+// Only origins in ALLOWED_ORIGINS (plus localhost outside production) may
+// call the admin API from another site. The public READ routes (GET
+// fund / discussions / announcements / events / recaps / gallery / theme)
+// stay open to every site via `publicCors` below, because the public
+// website displays this data.
+const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true);
+    if (ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
+    if (!IS_PROD && LOCAL_ORIGIN.test(origin)) return cb(null, true);
+    return cb(null, false);
+  },
+}));
+const publicCors = cors();
+
+app.use(express.json({ limit: '50kb' }));
+
+// ── Rate limiting ──
+const rlBase = { standardHeaders: true, legacyHeaders: false };
+const rlMessage = text => ({ error: text });
+
+const apiLimiter = rateLimit({
+  ...rlBase, windowMs: 15 * 60 * 1000, limit: 1500,
+  message: rlMessage('Too many requests — please slow down.'),
+});
+const loginLimiter = rateLimit({
+  ...rlBase, windowMs: 15 * 60 * 1000, limit: 10,
+  message: rlMessage('Too many login attempts — try again in 15 minutes.'),
+});
+const signupLimiter = rateLimit({
+  ...rlBase, windowMs: 60 * 60 * 1000, limit: 10,
+  message: rlMessage('Too many sign-up attempts — try again later.'),
+});
+const resetLimiter = rateLimit({
+  ...rlBase, windowMs: 60 * 60 * 1000, limit: 6,
+  message: rlMessage('Too many password-reset requests — try again later.'),
+});
+app.use('/api', apiLimiter);
+
+// Every :id must be a real 24-char ObjectId (also stops malformed ids
+// from causing 500 CastErrors).
+app.param('id', (req, res, next, id) => {
+  if (!isObjectId(id)) return res.status(400).json({ error: 'Invalid id' });
+  next();
+});
+
+
+/* ═══════════════════════════════════════════════
+   STATIC FILES
+   The old version served the WHOLE project folder, which exposed
+   server.js (including the old fallback JWT secret and invite code),
+   package.json and anything else sitting next to it. Now only normal
+   website file types are served, and server-side files are blocked
+   by name. For best safety, move your HTML/CSS/JS/images into a
+   `public/` folder and serve only that.
+═══════════════════════════════════════════════ */
+const STATIC_ALLOWED_EXT = new Set([
+  '.html', '.htm', '.css', '.js',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.svg', '.ico',
+  '.woff', '.woff2', '.ttf', '.otf',
+  '.txt', '.xml', '.webmanifest',
+]);
+const STATIC_BLOCKED_NAMES = new Set([
+  'server.js', 'package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml',
+  'render.yaml', 'dockerfile', 'procfile',
+]);
+
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+
+  let decoded;
+  try { decoded = decodeURIComponent(req.path).toLowerCase(); }
+  catch (e) { return res.status(400).end(); }
+
+  if (decoded === '/' || decoded.startsWith('/api/')) return next();
+
+  const parts = decoded.split('/').filter(Boolean);
+  if (parts.some(seg => seg.startsWith('.') || seg === 'node_modules')) return res.status(404).end();
+
+  const base = parts[parts.length - 1] || '';
+  if (STATIC_BLOCKED_NAMES.has(base)) return res.status(404).end();
+
+  const ext = path.extname(base);
+  if (ext && !STATIC_ALLOWED_EXT.has(ext)) return res.status(404).end();
+
+  next();
+});
+
+app.use(express.static(path.join(__dirname), { dotfiles: 'ignore' }));
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'login.html'));
 });
@@ -204,6 +463,10 @@ const userSchema = new mongoose.Schema({
   blocked:    { type: Boolean, default: false },
   lastSeen:   { type: Date,   default: null },
   lastAction: { type: String, default: null },
+  // Set whenever the password is reset. Login tokens issued BEFORE this
+  // moment stop working, so resetting a password also logs out anyone
+  // who was using the old one.
+  passwordChangedAt: { type: Date, default: null },
   createdAt:  { type: Date,   default: Date.now },
 });
 const User = mongoose.model('User', userSchema);
@@ -211,7 +474,8 @@ const User = mongoose.model('User', userSchema);
 const passwordResetSchema = new mongoose.Schema({
   userId:    { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   token:     { type: String, required: true },
-  expiresAt: { type: Date,   required: true },
+  // TTL index: MongoDB deletes expired reset records automatically
+  expiresAt: { type: Date,   required: true, index: { expires: 0 } },
   used:      { type: Boolean, default: false },
 });
 const PasswordReset = mongoose.model('PasswordReset', passwordResetSchema);
@@ -226,18 +490,57 @@ const mailer = nodemailer.createTransport({
   },
 });
 
-// Middleware: verify JWT only (public-ish routes)
-function requireAuth(req, res, next) {
-  const authHeader = req.headers['authorization'] || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+// A real bcrypt hash used only to keep login timing the same whether or
+// not the email exists (stops attackers discovering which emails are admins).
+const DUMMY_HASH = bcrypt.hashSync('timing-equaliser-not-a-real-password', 12);
+
+// ONE function checks every protected request against the database:
+// valid signature, account still exists, not blocked, role is the
+// CURRENT role (not whatever was in the token), password not changed
+// since the token was issued, and (optionally) super admin.
+async function authenticate(req, res, next, { superOnly = false, touch = false } = {}) {
+  const header = req.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
   if (!token) return res.status(401).json({ error: 'Unauthorized — please sign in' });
+
+  let decoded;
   try {
-    req.user = jwt.verify(token, JWT_SECRET);
-    next();
+    decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
   } catch (e) {
     return res.status(401).json({ error: 'Session expired — please sign in again' });
   }
+  if (!decoded || !isObjectId(String(decoded.id))) {
+    return res.status(401).json({ error: 'Session expired — please sign in again' });
+  }
+
+  try {
+    const user = await User.findById(decoded.id)
+      .select('blocked role name email passwordChangedAt').lean();
+
+    if (!user)        return res.status(401).json({ error: 'Account not found' });
+    if (user.blocked) return res.status(403).json({ error: 'Your account has been suspended' });
+    if (user.passwordChangedAt && (decoded.iat || 0) * 1000 < user.passwordChangedAt.getTime()) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
+    if (superOnly && user.role !== 'superadmin') {
+      return res.status(403).json({ error: 'Super admin access required' });
+    }
+
+    req.user = { id: String(user._id), email: user.email, name: user.name, role: user.role };
+
+    if (touch) {
+      const action = `${req.method} ${req.route && req.route.path ? req.route.path : req.path}`;
+      User.findByIdAndUpdate(user._id, { lastSeen: new Date(), lastAction: action }).catch(() => {});
+    }
+    next();
+  } catch (err) {
+    console.error('authenticate():', err);
+    res.status(500).json({ error: 'Server error' });
+  }
 }
+
+const requireAuthStrict = (req, res, next) => authenticate(req, res, next, { touch: true });
+const requireSuperAdmin = (req, res, next) => authenticate(req, res, next, { superOnly: true });
 
 
 /* ═══════════════════════════════════════════════
@@ -245,49 +548,69 @@ function requireAuth(req, res, next) {
 ═══════════════════════════════════════════════ */
 
 // POST /api/auth/signup
-app.post('/api/auth/signup', async (req, res) => {
+app.post('/api/auth/signup', signupLimiter, async (req, res) => {
   try {
-    const { name, email, password, inviteCode } = req.body;
+    const b = req.body || {};
+    const name  = cleanText(b.name, 100);
+    const email = normalizeEmail(b.email);
+    const password   = typeof b.password === 'string' ? b.password : '';
+    const inviteCode = typeof b.inviteCode === 'string' ? b.inviteCode : '';
+
+    if (!INVITE_CODE) {
+      return res.status(403).json({ error: 'Sign-ups are currently disabled' });
+    }
     if (!name || !email || !password || !inviteCode) {
       return res.status(400).json({ error: 'All fields are required' });
     }
-    if ((inviteCode || '').toUpperCase() !== INVITE_CODE) {
+    if (!safeEqual(inviteCode.trim().toUpperCase(), INVITE_CODE)) {
       return res.status(403).json({ error: 'Invalid invite code' });
     }
-    if (password.length < 8) {
+    if (password.length < PASSWORD_MIN) {
       return res.status(400).json({ error: 'Password must be at least 8 characters' });
     }
-    const exists = await User.findOne({ email: email.toLowerCase() });
+    if (password.length > PASSWORD_MAX) {
+      return res.status(400).json({ error: 'Password is too long' });
+    }
+    const exists = await User.findOne({ email });
     if (exists) return res.status(409).json({ error: 'An account with this email already exists' });
 
     const hash = await bcrypt.hash(password, 12);
     const userCount = await User.countDocuments();
     const role = userCount === 0 ? 'superadmin' : 'admin';
-    await User.create({ name: name.slice(0, 100), email, password: hash, role });
+    await User.create({ name, email, password: hash, role });
     res.status(201).json({ success: true });
   } catch (err) {
+    if (err && err.code === 11000) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
     console.error('POST /api/auth/signup:', err);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
 // POST /api/auth/login
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const b = req.body || {};
+    const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : '';
+    const password = typeof b.password === 'string' ? b.password : '';
     if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
 
-    const user = await User.findOne({ email: email.toLowerCase() });
-    if (!user) return res.status(401).json({ error: 'Invalid email or password' });
-    if (user.blocked) return res.status(403).json({ error: 'Your account has been suspended' });
+    const user = email.length <= 254 ? await User.findOne({ email }) : null;
 
-    const match = await bcrypt.compare(password, user.password);
-    if (!match) return res.status(401).json({ error: 'Invalid email or password' });
+    // Always run bcrypt (against a dummy hash if no such user) so the
+    // response time doesn't reveal whether the email is registered.
+    const match = password.length <= PASSWORD_MAX
+      ? await bcrypt.compare(password, user ? user.password : DUMMY_HASH)
+      : false;
+
+    if (!user || !match) return res.status(401).json({ error: 'Invalid email or password' });
+    if (user.blocked)    return res.status(403).json({ error: 'Your account has been suspended' });
 
     const token = jwt.sign(
       { id: user._id, email: user.email, name: user.name, role: user.role },
       JWT_SECRET,
-      { expiresIn: '8h' }
+      { algorithm: 'HS256', expiresIn: '8h' }
     );
 
     User.findByIdAndUpdate(user._id, { lastSeen: new Date(), lastAction: 'LOGIN' }).catch(() => {});
@@ -300,95 +623,112 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // GET /api/auth/me
-app.get('/api/auth/me', requireAuth, (req, res) => {
+app.get('/api/auth/me', requireAuthStrict, (req, res) => {
   res.json({ id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role });
 });
 
-// POST /api/auth/forgot-password
-app.post('/api/auth/forgot-password', async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'Email is required' });
+// Builds the reset token + emails the link. Runs AFTER the response has
+// been sent, so the reply takes the same time whether or not the email
+// belongs to an admin (no account-guessing by timing).
+async function sendPasswordResetEmail(email) {
+  const user = await User.findOne({ email });
+  if (!user) return;
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
+  // Invalidate any existing unused tokens for this user
+  await PasswordReset.deleteMany({ userId: user._id });
 
-    // Always respond 200 — don't reveal whether the email exists
-    if (!user) return res.json({ success: true });
+  const rawToken    = crypto.randomBytes(32).toString('hex');
+  const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex');
 
-    // Invalidate any existing unused tokens for this user
-    await PasswordReset.deleteMany({ userId: user._id });
+  await PasswordReset.create({
+    userId:    user._id,
+    token:     hashedToken,
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000), // 1 hour
+  });
 
-    const rawToken    = crypto.randomBytes(32).toString('hex');
-    const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const BASE_URL = (process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+  const resetUrl = `${BASE_URL}/reset-password.html?token=${rawToken}`;
 
-    await PasswordReset.create({
-      userId:    user._id,
-      token:     hashedToken,
-      expiresAt: new Date(Date.now() + 60 * 60 * 1000), // 1 hour
-    });
-
-    const BASE_URL = (process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
-    const resetUrl = `${BASE_URL}/reset-password.html?token=${rawToken}`;
-
-    await mailer.sendMail({
-      from:    `"Makeni Central SDA Admin" <${process.env.GMAIL_USER}>`,
-      to:      user.email,
-      subject: 'Reset your admin password',
-      html: `
-        <div style="font-family:sans-serif;max-width:480px;margin:auto;padding:32px 24px;background:#fff;border-radius:12px;border:1px solid #e2e2e2">
-          <div style="text-align:center;margin-bottom:24px">
-            <div style="width:48px;height:48px;border-radius:50%;background:#041534;display:inline-flex;align-items:center;justify-content:center;font-family:Georgia,serif;font-size:20px;color:#e6c364;font-weight:700">M</div>
-            <h2 style="margin:12px 0 4px;color:#041534;font-size:18px">Makeni Central SDA</h2>
-            <p style="color:#777;font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:0">Admin Portal</p>
-          </div>
-          <p style="color:#1a1c1c;font-size:15px">Hi <strong>${user.name}</strong>,</p>
-          <p style="color:#45464e;font-size:14px;line-height:1.6">
-            We received a request to reset your password. Click the button below to choose a new one.
-            This link will expire in <strong>1 hour</strong>.
-          </p>
-          <div style="text-align:center;margin:28px 0">
-            <a href="${resetUrl}" style="background:#041534;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-size:14px;font-weight:600;display:inline-block">
-              Reset Password
-            </a>
-          </div>
-          <p style="color:#888;font-size:12px;line-height:1.6">
-            If you didn't request this, you can safely ignore this email — your password will remain unchanged.
-          </p>
-          <hr style="border:none;border-top:1px solid #eee;margin:24px 0"/>
-          <p style="color:#aaa;font-size:11px;text-align:center">Makeni Central SDA Church Admin Portal</p>
+  await mailer.sendMail({
+    from:    `"Makeni Central SDA Admin" <${process.env.GMAIL_USER}>`,
+    to:      user.email,
+    subject: 'Reset your admin password',
+    html: `
+      <div style="font-family:sans-serif;max-width:480px;margin:auto;padding:32px 24px;background:#fff;border-radius:12px;border:1px solid #e2e2e2">
+        <div style="text-align:center;margin-bottom:24px">
+          <div style="width:48px;height:48px;border-radius:50%;background:#041534;display:inline-flex;align-items:center;justify-content:center;font-family:Georgia,serif;font-size:20px;color:#e6c364;font-weight:700">M</div>
+          <h2 style="margin:12px 0 4px;color:#041534;font-size:18px">Makeni Central SDA</h2>
+          <p style="color:#777;font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin:0">Admin Portal</p>
         </div>
-      `,
-    });
+        <p style="color:#1a1c1c;font-size:15px">Hi <strong>${escapeHtml(user.name)}</strong>,</p>
+        <p style="color:#45464e;font-size:14px;line-height:1.6">
+          We received a request to reset your password. Click the button below to choose a new one.
+          This link will expire in <strong>1 hour</strong>.
+        </p>
+        <div style="text-align:center;margin:28px 0">
+          <a href="${resetUrl}" style="background:#041534;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-size:14px;font-weight:600;display:inline-block">
+            Reset Password
+          </a>
+        </div>
+        <p style="color:#888;font-size:12px;line-height:1.6">
+          If you didn't request this, you can safely ignore this email — your password will remain unchanged.
+        </p>
+        <hr style="border:none;border-top:1px solid #eee;margin:24px 0"/>
+        <p style="color:#aaa;font-size:11px;text-align:center">Makeni Central SDA Church Admin Portal</p>
+      </div>
+    `,
+  });
+}
 
-    res.json({ success: true });
-  } catch (err) {
-    console.error('POST /api/auth/forgot-password:', err);
-    res.status(500).json({ error: 'Server error' });
+// POST /api/auth/forgot-password
+app.post('/api/auth/forgot-password', resetLimiter, (req, res) => {
+  const raw = (req.body || {}).email;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return res.status(400).json({ error: 'Email is required' });
   }
+
+  // Always respond 200 straight away — don't reveal whether the email exists
+  res.json({ success: true });
+
+  const email = normalizeEmail(raw);
+  if (!email) return;
+  sendPasswordResetEmail(email).catch(err => {
+    console.error('POST /api/auth/forgot-password (background):', err.message);
+  });
 });
 
 // POST /api/auth/reset-password
-app.post('/api/auth/reset-password', async (req, res) => {
+app.post('/api/auth/reset-password', resetLimiter, async (req, res) => {
   try {
-    const { token, password } = req.body;
+    const b = req.body || {};
+    const token = typeof b.token === 'string' ? b.token.trim() : '';
+    const password = typeof b.password === 'string' ? b.password : '';
+
     if (!token || !password) return res.status(400).json({ error: 'Token and password are required' });
-    if (password.length < 8)  return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (password.length < PASSWORD_MIN) return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (password.length > PASSWORD_MAX) return res.status(400).json({ error: 'Password is too long' });
+    if (!/^[a-f\d]{64}$/i.test(token)) {
+      return res.status(400).json({ error: 'This reset link is invalid or has expired' });
+    }
 
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
 
-    const resetRecord = await PasswordReset.findOne({
-      token:     hashedToken,
-      used:      false,
-      expiresAt: { $gt: new Date() },
-    });
+    // Claim the token atomically so two requests can't both use it
+    const resetRecord = await PasswordReset.findOneAndUpdate(
+      { token: hashedToken, used: false, expiresAt: { $gt: new Date() } },
+      { $set: { used: true } }
+    );
 
     if (!resetRecord) {
       return res.status(400).json({ error: 'This reset link is invalid or has expired' });
     }
 
     const hash = await bcrypt.hash(password, 12);
-    await User.findByIdAndUpdate(resetRecord.userId, { password: hash });
-    await PasswordReset.findByIdAndUpdate(resetRecord._id, { used: true });
+    await User.findByIdAndUpdate(resetRecord.userId, {
+      password: hash,
+      passwordChangedAt: new Date(),
+    });
+    await PasswordReset.deleteMany({ userId: resetRecord.userId });
 
     res.json({ success: true });
   } catch (err) {
@@ -516,7 +856,7 @@ const GalleryPhoto = mongoose.model('GalleryPhoto', galleryPhotoSchema);
    but all public WRITES live on the other server)
 ═══════════════════════════════════════════════ */
 
-app.get('/api/fund', async (req, res) => {
+app.get('/api/fund', publicCors, async (req, res) => {
   try {
     let fund = await Fund.findOne();
     if (!fund) fund = await Fund.create({ raised: 0, goal: 500000, donors: 0 });
@@ -527,19 +867,28 @@ app.get('/api/fund', async (req, res) => {
   }
 });
 
-app.get('/api/discussions', async (req, res) => {
+app.get('/api/discussions', publicCors, async (req, res) => {
   try {
-    const { category } = req.query;
+    // Only a plain string is accepted — blocks ?category[$ne]=x injection
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
     const filter = category && category !== 'all' ? { category } : {};
-    const discussions = await Discussion.find(filter).sort({ createdAt: -1 }).lean();
-    res.json(discussions);
+    const discussions = await Discussion.find(filter).sort({ createdAt: -1 }).limit(500).lean();
+
+    // Visitor-written text: strip any HTML before it reaches a page
+    res.json(discussions.map(d => ({
+      ...d,
+      name:     stripTagsOut(d.name),
+      category: stripTagsOut(d.category),
+      title:    stripTagsOut(d.title),
+      body:     stripTagsOut(d.body),
+    })));
   } catch (err) {
     console.error('GET /api/discussions:', err);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-app.get('/api/theme', async (req, res) => {
+app.get('/api/theme', publicCors, async (req, res) => {
   try {
     const theme = await Theme.findOne().sort({ updatedAt: -1 }).lean();
     res.json(theme || null);
@@ -549,12 +898,12 @@ app.get('/api/theme', async (req, res) => {
   }
 });
 
-app.get('/api/announcements', async (req, res) => {
+app.get('/api/announcements', publicCors, async (req, res) => {
   try {
     const now = new Date();
     const announcements = await Announcement
       .find({ $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] })
-      .sort({ createdAt: -1 }).lean();
+      .sort({ createdAt: -1 }).limit(300).lean();
     res.json(announcements);
   } catch (err) {
     console.error('GET /api/announcements:', err);
@@ -562,10 +911,10 @@ app.get('/api/announcements', async (req, res) => {
   }
 });
 
-app.get('/api/events', async (req, res) => {
+app.get('/api/events', publicCors, async (req, res) => {
   try {
     const now = new Date();
-    const events = await Event.find({ date: { $gte: now } }).sort({ date: 1 }).lean();
+    const events = await Event.find({ date: { $gte: now } }).sort({ date: 1 }).limit(300).lean();
     res.json(events);
   } catch (err) {
     console.error('GET /api/events:', err);
@@ -573,9 +922,9 @@ app.get('/api/events', async (req, res) => {
   }
 });
 
-app.get('/api/recaps', async (req, res) => {
+app.get('/api/recaps', publicCors, async (req, res) => {
   try {
-    const recaps = await Recap.find().sort({ createdAt: -1 }).lean();
+    const recaps = await Recap.find().sort({ createdAt: -1 }).limit(300).lean();
     res.json(recaps);
   } catch (err) {
     console.error('GET /api/recaps:', err);
@@ -588,11 +937,11 @@ app.get('/api/recaps', async (req, res) => {
 // Optional ?category=worship|youth|community|baptism|events filters;
 // omit (or pass "all") to get everything. Read-only here — writes are
 // below in the ROUTES — ADMIN section, gated by requireAuthStrict.
-app.get('/api/gallery', async (req, res) => {
+app.get('/api/gallery', publicCors, async (req, res) => {
   try {
-    const { category } = req.query;
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
     const filter = category && category !== 'all' ? { category } : {};
-    const photos = await GalleryPhoto.find(filter).sort({ createdAt: -1 }).lean();
+    const photos = await GalleryPhoto.find(filter).sort({ createdAt: -1 }).limit(500).lean();
     res.json(photos);
   } catch (err) {
     console.error('GET /api/gallery:', err);
@@ -618,13 +967,14 @@ const AuditLog = mongoose.model('AuditLog', auditSchema);
 
 async function audit(req, action, details = {}) {
   try {
-    const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim()
-            || req.socket?.remoteAddress || 'unknown';
+    // req.ip respects `trust proxy`, so it can't be faked by sending
+    // your own X-Forwarded-For header like the old code allowed.
     await AuditLog.create({
       adminId:    req.user.id,
       adminName:  req.user.name,
       adminEmail: req.user.email,
-      action, details, ip,
+      action, details,
+      ip: req.ip || 'unknown',
     });
   } catch (e) {
     console.warn('audit() failed:', e.message);
@@ -633,60 +983,19 @@ async function audit(req, action, details = {}) {
 
 
 /* ═══════════════════════════════════════════════
-   STRICT AUTH MIDDLEWARE
-═══════════════════════════════════════════════ */
-
-async function requireAuthStrict(req, res, next) {
-  const authHeader = req.headers['authorization'] || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) return res.status(401).json({ error: 'Unauthorized — please sign in' });
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const user = await User.findById(decoded.id).select('blocked role name email').lean();
-    if (!user)        return res.status(401).json({ error: 'Account not found' });
-    if (user.blocked) return res.status(403).json({ error: 'Your account has been suspended' });
-    req.user = { ...decoded, role: user.role };
-    const action = `${req.method} ${req.path}`;
-    User.findByIdAndUpdate(decoded.id, { lastSeen: new Date(), lastAction: action }).catch(() => {});
-    next();
-  } catch (e) {
-    return res.status(401).json({ error: 'Session expired — please sign in again' });
-  }
-}
-
-// NOTE: '/api/visits' and '/api/gallery' are protected here — without
-// them, the DELETE/POST routes would have no auth at all, meaning
-// anyone who found the URL could create or wipe content without ever
-// logging in. GET requests on these paths stay public (see the `next()`
-// fallthrough below) since the public site and dashboard both need to
-// read this data without a token.
-app.use([
-  '/api/audit',
-  '/api/donations',
-  '/api/fund/goal',
-  '/api/theme',
-  '/api/announcements',
-  '/api/events',
-  '/api/recaps',
-  '/api/visits',
-  '/api/gallery',
-], (req, res, next) => {
-  if (['POST','PUT','PATCH','DELETE'].includes(req.method)) {
-    return requireAuthStrict(req, res, next);
-  }
-  next();
-});
-
-
-/* ═══════════════════════════════════════════════
    ROUTES — ADMIN
+   EVERY route below checks the login on its own
+   (requireAuthStrict). The old version relied on a
+   path-prefix guard for several of them, which is easy
+   to break by accident when adding a new route.
 ═══════════════════════════════════════════════ */
 
-app.post('/api/audit', requireAuth, async (req, res) => {
+app.post('/api/audit', requireAuthStrict, async (req, res) => {
   try {
-    const { action, details } = req.body;
+    const b = req.body || {};
+    const action = cleanText(b.action, 80).toUpperCase();
     if (!action) return res.status(400).json({ error: 'action required' });
-    await audit(req, action.toUpperCase().slice(0, 80), details || {});
+    await audit(req, action, safeDetails(b.details));
     res.json({ success: true });
   } catch (err) {
     console.error('POST /api/audit:', err);
@@ -694,9 +1003,9 @@ app.post('/api/audit', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/donations', requireAuth, async (req, res) => {
+app.get('/api/donations', requireAuthStrict, async (req, res) => {
   try {
-    const donations = await Donation.find().sort({ createdAt: -1 }).lean();
+    const donations = await Donation.find().sort({ createdAt: -1 }).limit(5000).lean();
     res.json(donations);
   } catch (err) {
     console.error('GET /api/donations:', err);
@@ -704,22 +1013,30 @@ app.get('/api/donations', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/visits', requireAuth, async (req, res) => {
+app.get('/api/visits', requireAuthStrict, async (req, res) => {
   try {
     const { upcoming } = req.query;
     const filter = upcoming === 'true'
       ? { date: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) } }
       : {};
 
-    const visits = await Visit.find(filter).sort({ date: 1 }).lean();
-    res.json(visits);
+    const visits = await Visit.find(filter).sort({ date: 1 }).limit(5000).lean();
+
+    // Visitor-written text: strip any HTML before it reaches the dashboard
+    res.json(visits.map(v => ({
+      ...v,
+      service: stripTagsOut(v.service),
+      time:    stripTagsOut(v.time),
+      name:    stripTagsOut(v.name),
+      phone:   stripTagsOut(v.phone),
+    })));
   } catch (err) {
     console.error('GET /api/visits:', err);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-app.delete('/api/discussions/:id', requireAuth, async (req, res) => {
+app.delete('/api/discussions/:id', requireAuthStrict, async (req, res) => {
   try {
     const discussion = await Discussion.findByIdAndDelete(req.params.id);
     if (!discussion) return res.status(404).json({ error: 'Not found' });
@@ -731,13 +1048,13 @@ app.delete('/api/discussions/:id', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/fund/goal', requireAuth, async (req, res) => {
+app.post('/api/fund/goal', requireAuthStrict, async (req, res) => {
   try {
-    const { goal } = req.body;
-    if (!goal || isNaN(goal) || Number(goal) <= 0) {
+    const goal = toFiniteNumber((req.body || {}).goal);
+    if (!Number.isFinite(goal) || goal <= 0 || goal > 1e9) {
       return res.status(400).json({ error: 'Invalid goal amount' });
     }
-    const fund = await Fund.findOneAndUpdate({}, { $set: { goal: Number(goal) } }, { upsert: true, new: true });
+    const fund = await Fund.findOneAndUpdate({}, { $set: { goal } }, { upsert: true, new: true });
     await audit(req, 'UPDATE_FUND_GOAL', { newGoal: fund.goal });
     res.json({ success: true, goal: fund.goal });
   } catch (err) {
@@ -746,12 +1063,17 @@ app.post('/api/fund/goal', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/theme', requireAuth, async (req, res) => {
+app.post('/api/theme', requireAuthStrict, async (req, res) => {
   try {
-    const { heading, ref, body } = req.body;
+    const b = req.body || {};
+    const heading = cleanText(b.heading, 60);
     if (!heading) return res.status(400).json({ error: 'Heading required' });
     await Theme.deleteMany({});
-    const theme = await Theme.create({ heading: heading.slice(0,60), ref: (ref||'').slice(0,40), body: (body||'').slice(0,300) });
+    const theme = await Theme.create({
+      heading,
+      ref:  cleanText(b.ref, 40),
+      body: cleanText(b.body, 300),
+    });
     await audit(req, 'UPDATE_THEME', { heading: theme.heading });
     res.json({ success: true });
   } catch (err) {
@@ -760,15 +1082,25 @@ app.post('/api/theme', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/announcements', requireAuth, async (req, res) => {
+app.post('/api/announcements', requireAuthStrict, async (req, res) => {
   try {
-    const { text, title, category, expiresAt } = req.body;
+    const b = req.body || {};
+    const text = cleanText(b.text, 1500);
     if (!text) return res.status(400).json({ error: 'Text required' });
+
+    let expiresAt = null;
+    if (b.expiresAt) {
+      expiresAt = typeof b.expiresAt === 'string' ? new Date(b.expiresAt) : null;
+      if (!expiresAt || isNaN(expiresAt.getTime())) {
+        return res.status(400).json({ error: 'Invalid expiry date' });
+      }
+    }
+
     const ann = await Announcement.create({
-      text:      text.slice(0, 1500),
-      title:     (title || '').slice(0, 100),
-      category:  (category || 'general').slice(0, 40).toLowerCase(),
-      expiresAt: expiresAt ? new Date(expiresAt) : null,
+      text,
+      title:    cleanText(b.title, 100),
+      category: cleanText(b.category, 40).toLowerCase() || 'general',
+      expiresAt,
     });
     await audit(req, 'CREATE_ANNOUNCEMENT', { announcementId: ann._id, title: ann.title });
     res.status(201).json({ success: true, id: ann._id });
@@ -778,7 +1110,7 @@ app.post('/api/announcements', requireAuth, async (req, res) => {
   }
 });
 
-app.delete('/api/announcements/:id', requireAuth, async (req, res) => {
+app.delete('/api/announcements/:id', requireAuthStrict, async (req, res) => {
   try {
     const ann = await Announcement.findByIdAndDelete(req.params.id);
     if (!ann) return res.status(404).json({ error: 'Not found' });
@@ -791,9 +1123,8 @@ app.delete('/api/announcements/:id', requireAuth, async (req, res) => {
 });
 
 // ── DELETE /api/visits/:id ──
-// Removes a single visit submission. Now requires auth (see the
-// requireAuthStrict middleware registration above) and is logged.
-app.delete('/api/visits/:id', requireAuth, async (req, res) => {
+// Removes a single visit submission. Requires auth and is logged.
+app.delete('/api/visits/:id', requireAuthStrict, async (req, res) => {
   try {
     const deleted = await Visit.findByIdAndDelete(req.params.id);
     if (!deleted) {
@@ -808,8 +1139,8 @@ app.delete('/api/visits/:id', requireAuth, async (req, res) => {
 });
 
 // ── DELETE /api/visits ──
-// Clears ALL visit submissions. Now requires auth and is logged.
-app.delete('/api/visits', requireAuth, async (req, res) => {
+// Clears ALL visit submissions. Requires auth and is logged.
+app.delete('/api/visits', requireAuthStrict, async (req, res) => {
   try {
     const result = await Visit.deleteMany({});
     await audit(req, 'CLEAR_VISITS', { deleted: result.deletedCount });
@@ -821,17 +1152,19 @@ app.delete('/api/visits', requireAuth, async (req, res) => {
 });
 
 // POST /api/events — multipart/form-data: fields + a single `poster` file.
-// The file is parsed into memory by multer, then streamed straight to
-// Cloudinary — nothing is ever written to local disk.
-app.post('/api/events', uploadEventPoster.single('poster'), async (req, res) => {
+// The login is checked BEFORE multer so strangers can't push files
+// through to Cloudinary. The file is parsed into memory by multer, then
+// streamed straight to Cloudinary — nothing is ever written to local disk.
+app.post('/api/events', requireAuthStrict, uploadEventPoster.single('poster'), verifyUploadedImages, async (req, res) => {
   try {
-    const { title, date, time, location, info } = req.body;
+    const b = req.body || {};
+    const title = cleanText(b.title, 120);
 
-    if (!title || !date) {
+    if (!title || !b.date || typeof b.date !== 'string') {
       return res.status(400).json({ error: 'Title and date are required' });
     }
 
-    const parsedDate = new Date(date);
+    const parsedDate = new Date(b.date);
     if (isNaN(parsedDate.getTime())) {
       return res.status(400).json({ error: 'Invalid date' });
     }
@@ -844,12 +1177,12 @@ app.post('/api/events', uploadEventPoster.single('poster'), async (req, res) => 
     }
 
     const event = await Event.create({
-      title:     title.slice(0, 120),
+      title,
       posterUrl,
       date:      parsedDate,
-      time:      (time || '').slice(0, 60),
-      location:  (location || '').slice(0, 150),
-      info:      (info || '').slice(0, 1000),
+      time:      cleanText(b.time, 60),
+      location:  cleanText(b.location, 150),
+      info:      cleanText(b.info, 1000),
     });
 
     await audit(req, 'CREATE_EVENT', { eventId: event._id, title: event.title });
@@ -860,7 +1193,7 @@ app.post('/api/events', uploadEventPoster.single('poster'), async (req, res) => 
   }
 });
 
-app.patch('/api/events/:id/feature', async (req, res) => {
+app.patch('/api/events/:id/feature', requireAuthStrict, async (req, res) => {
   try {
     const exists = await Event.exists({ _id: req.params.id });
     if (!exists) return res.status(404).json({ error: 'Not found' });
@@ -876,7 +1209,7 @@ app.patch('/api/events/:id/feature', async (req, res) => {
   }
 });
 
-app.delete('/api/events/:id', async (req, res) => {
+app.delete('/api/events/:id', requireAuthStrict, async (req, res) => {
   try {
     const event = await Event.findByIdAndDelete(req.params.id);
     if (!event) return res.status(404).json({ error: 'Not found' });
@@ -891,9 +1224,10 @@ app.delete('/api/events/:id', async (req, res) => {
 });
 
 // POST /api/recaps — multipart/form-data: fields + up to 10 files under `images`
-app.post('/api/recaps', uploadRecapImages.array('images', 10), async (req, res) => {
+app.post('/api/recaps', requireAuthStrict, uploadRecapImages.array('images', 10), verifyUploadedImages, async (req, res) => {
   try {
-    const { title, description } = req.body;
+    const b = req.body || {};
+    const title = cleanText(b.title, 120);
 
     if (!title) {
       return res.status(400).json({ error: 'Title is required' });
@@ -911,8 +1245,8 @@ app.post('/api/recaps', uploadRecapImages.array('images', 10), async (req, res) 
     }
 
     const recap = await Recap.create({
-      title:       title.slice(0, 120),
-      description: (description || '').slice(0, 1000),
+      title,
+      description: cleanText(b.description, 1000),
       images,
     });
 
@@ -924,7 +1258,7 @@ app.post('/api/recaps', uploadRecapImages.array('images', 10), async (req, res) 
   }
 });
 
-app.delete('/api/recaps/:id', async (req, res) => {
+app.delete('/api/recaps/:id', requireAuthStrict, async (req, res) => {
   try {
     const recap = await Recap.findByIdAndDelete(req.params.id);
     if (!recap) return res.status(404).json({ error: 'Not found' });
@@ -944,9 +1278,11 @@ app.delete('/api/recaps/:id', async (req, res) => {
 // + a single `photo` file. Category must be one of GALLERY_CATEGORIES
 // so it always lines up with a filter pill on the home page. Image is
 // parsed into memory by multer, then streamed straight to Cloudinary.
-app.post('/api/gallery', uploadGalleryPhoto.single('photo'), async (req, res) => {
+app.post('/api/gallery', requireAuthStrict, uploadGalleryPhoto.single('photo'), verifyUploadedImages, async (req, res) => {
   try {
-    const { title, category } = req.body;
+    const b = req.body || {};
+    const title = cleanText(b.title, 120);
+    const category = typeof b.category === 'string' ? b.category : '';
 
     if (!title || !category) {
       return res.status(400).json({ error: 'Title and category are required' });
@@ -962,11 +1298,7 @@ app.post('/api/gallery', uploadGalleryPhoto.single('photo'), async (req, res) =>
     const imageUrl = await uploadImageBuffer(req.file.buffer, 'makeni-central/gallery');
     console.log('✅ Gallery photo uploaded');
 
-    const photo = await GalleryPhoto.create({
-      title: title.slice(0, 120),
-      category,
-      imageUrl,
-    });
+    const photo = await GalleryPhoto.create({ title, category, imageUrl });
 
     await audit(req, 'CREATE_GALLERY_PHOTO', { photoId: photo._id, title: photo.title, category: photo.category });
     res.status(201).json({ success: true, id: photo._id });
@@ -977,7 +1309,7 @@ app.post('/api/gallery', uploadGalleryPhoto.single('photo'), async (req, res) =>
 });
 
 // DELETE /api/gallery/:id
-app.delete('/api/gallery/:id', async (req, res) => {
+app.delete('/api/gallery/:id', requireAuthStrict, async (req, res) => {
   try {
     const photo = await GalleryPhoto.findByIdAndDelete(req.params.id);
     if (!photo) return res.status(404).json({ error: 'Not found' });
@@ -993,34 +1325,14 @@ app.delete('/api/gallery/:id', async (req, res) => {
 
 
 /* ═══════════════════════════════════════════════
-   SUPER ADMIN MIDDLEWARE
-═══════════════════════════════════════════════ */
-
-async function requireSuperAdmin(req, res, next) {
-  const authHeader = req.headers['authorization'] || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) return res.status(401).json({ error: 'Unauthorized' });
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const user = await User.findById(decoded.id).select('role blocked name email').lean();
-    if (!user)              return res.status(401).json({ error: 'Account not found' });
-    if (user.blocked)       return res.status(403).json({ error: 'Your account has been suspended' });
-    if (user.role !== 'superadmin') return res.status(403).json({ error: 'Super admin access required' });
-    req.user = { ...decoded, role: user.role, name: user.name, email: user.email };
-    next();
-  } catch (e) {
-    return res.status(401).json({ error: 'Session expired' });
-  }
-}
-
-
-/* ═══════════════════════════════════════════════
    ROUTES — SUPER ADMIN
+   (requireSuperAdmin is defined with the other auth
+   middleware above)
 ═══════════════════════════════════════════════ */
 
 app.get('/api/superadmin/admins', requireSuperAdmin, async (req, res) => {
   try {
-    const admins = await User.find({}, '-password').sort({ createdAt: -1 }).lean();
+    const admins = await User.find({}, '-password -passwordChangedAt').sort({ createdAt: -1 }).lean();
 
     const ids = admins.map(a => a._id);
     const auditActivity = await AuditLog.aggregate([
@@ -1046,12 +1358,12 @@ app.get('/api/superadmin/admins', requireSuperAdmin, async (req, res) => {
 
 app.post('/api/superadmin/admins/:id/block', requireSuperAdmin, async (req, res) => {
   try {
-    const { blocked } = req.body;
+    const blocked = (req.body || {}).blocked === true || (req.body || {}).blocked === 'true';
     if (String(req.params.id) === String(req.user.id)) {
       return res.status(400).json({ error: "You can't block yourself" });
     }
     const user = await User.findByIdAndUpdate(
-      req.params.id, { $set: { blocked: !!blocked } }, { new: true, select: '-password' }
+      req.params.id, { $set: { blocked } }, { new: true, select: '-password' }
     );
     if (!user) return res.status(404).json({ error: 'Admin not found' });
     await audit(req, blocked ? 'BLOCK_ADMIN' : 'UNBLOCK_ADMIN', {
@@ -1081,9 +1393,14 @@ app.delete('/api/superadmin/admins/:id', requireSuperAdmin, async (req, res) => 
 
 app.post('/api/superadmin/admins/:id/role', requireSuperAdmin, async (req, res) => {
   try {
-    const { role } = req.body;
-    if (!['admin', 'superadmin'].includes(role)) {
+    const { role } = req.body || {};
+    if (typeof role !== 'string' || !['admin', 'superadmin'].includes(role)) {
       return res.status(400).json({ error: 'Invalid role' });
+    }
+    // Stops the last super admin from accidentally demoting themselves
+    // and leaving the system with nobody who can manage admins.
+    if (String(req.params.id) === String(req.user.id)) {
+      return res.status(400).json({ error: "You can't change your own role" });
     }
     const user = await User.findByIdAndUpdate(
       req.params.id, { $set: { role } }, { new: true, select: '-password' }
@@ -1099,14 +1416,17 @@ app.post('/api/superadmin/admins/:id/role', requireSuperAdmin, async (req, res) 
 
 app.get('/api/superadmin/audit', requireSuperAdmin, async (req, res) => {
   try {
-    const page    = Math.max(1, parseInt(req.query.page)  || 1);
-    const limit   = Math.min(100, parseInt(req.query.limit) || 50);
-    const adminId = req.query.adminId || null;
-    const action  = req.query.action  || null;
+    const page  = Math.max(1, parseInt(req.query.page, 10)  || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
 
     const filter = {};
-    if (adminId) filter.adminId = adminId;
-    if (action)  filter.action  = action;
+    if (req.query.adminId !== undefined && req.query.adminId !== '') {
+      if (!isObjectId(req.query.adminId)) return res.status(400).json({ error: 'Invalid adminId' });
+      filter.adminId = req.query.adminId;
+    }
+    if (typeof req.query.action === 'string' && req.query.action) {
+      filter.action = req.query.action;
+    }
 
     const [logs, total] = await Promise.all([
       AuditLog.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
@@ -1163,11 +1483,11 @@ const CLEARABLE = {
 
 app.delete('/api/superadmin/db/:collection', requireSuperAdmin, async (req, res) => {
   try {
-    const key = req.params.collection.toLowerCase();
-    if (!CLEARABLE[key]) {
+    const key = String(req.params.collection).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(CLEARABLE, key)) {
       return res.status(400).json({ error: 'Unknown or protected collection' });
     }
-    const olderThanDays = parseInt(req.query.olderThan) || 0;
+    const olderThanDays = Math.min(36500, Math.max(0, parseInt(req.query.olderThan, 10) || 0));
     let result;
     if (olderThanDays > 0 && !['themes', 'events', 'recaps', 'gallery'].includes(key)) {
       const cutoff = new Date(Date.now() - olderThanDays * 86400000);
@@ -1216,7 +1536,7 @@ cron.schedule('0 0 * * 4', async () => {
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 cron.schedule('*/10 * * * *', async () => {
   try {
-    const res = await fetch(`${SELF_URL}/api/fund`);
+    const res = await fetch(`${SELF_URL}/api/fund`, { signal: AbortSignal.timeout(15000) });
     console.log(`[CRON] Keep-alive ping → ${res.status}`);
   } catch (err) {
     console.error('[CRON] Keep-alive ping failed:', err);
@@ -1225,19 +1545,32 @@ cron.schedule('*/10 * * * *', async () => {
 
 
 /* ═══════════════════════════════════════════════
-   ERROR HANDLING — must be registered after all routes.
+   404 FOR UNKNOWN API ROUTES + ERROR HANDLING
+   Both must be registered after all routes.
 ═══════════════════════════════════════════════ */
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'Not found' });
+});
+
 app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+
   if (err instanceof multer.MulterError) {
     const messages = {
       LIMIT_FILE_SIZE:       'Image is too large — max 5MB per file.',
       LIMIT_FILE_COUNT:      'Too many images — max 10 per recap.',
-      LIMIT_UNEXPECTED_FILE: 'Too many images — max 10 per recap.',
+      LIMIT_UNEXPECTED_FILE: 'Too many images, or the wrong upload field was used.',
     };
     return res.status(400).json({ error: messages[err.code] || err.message });
   }
-  if (err && err.message === IMAGE_FILTER_ERROR) {
+  if (err && err.code === 'INVALID_FILE_TYPE') {
     return res.status(400).json({ error: err.message });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Malformed JSON in request body' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body is too large' });
   }
   console.error('Unhandled error:', err);
   res.status(500).json({ error: 'Server error' });
