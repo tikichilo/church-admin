@@ -32,7 +32,7 @@
  *                                              always readable cross-origin)
  *  RENDER_EXTERNAL_URL, PORT, NODE_ENV
  *
- * — New npm packages needed —  npm install helmet express-rate-limit
+ * Production dependencies are pinned in package-lock.json. Install with npm ci.
  */
 
 'use strict';
@@ -1487,12 +1487,18 @@ app.delete('/api/superadmin/db/:collection', requireSuperAdmin, async (req, res)
     if (!Object.prototype.hasOwnProperty.call(CLEARABLE, key)) {
       return res.status(400).json({ error: 'Unknown or protected collection' });
     }
-    const olderThanDays = Math.min(36500, Math.max(0, parseInt(req.query.olderThan, 10) || 0));
+    const age = req.query.olderThan;
+    if (age !== undefined && (typeof age !== 'string' || !/^[1-9]\d{0,4}$/.test(age) ||
+        Number(age) > 36500 || ['themes', 'events', 'recaps', 'gallery'].includes(key))) {
+      return res.status(400).json({ error: 'Invalid or unsupported age filter. No records were deleted.' });
+    }
+    const olderThanDays = Number(age || 0);
     let result;
-    if (olderThanDays > 0 && !['themes', 'events', 'recaps', 'gallery'].includes(key)) {
+    if (olderThanDays > 0) {
       const cutoff = new Date(Date.now() - olderThanDays * 86400000);
       const Model = { discussions: Discussion, announcements: Announcement, donations: Donation, auditlogs: AuditLog, visits: Visit }[key];
-      result = Model ? await Model.deleteMany({ createdAt: { $lt: cutoff } }) : await CLEARABLE[key]();
+      if (!Model) return res.status(400).json({ error: 'Age filter unavailable' });
+      result = await Model.deleteMany({ createdAt: { $lt: cutoff } });
     } else {
       result = await CLEARABLE[key]();
     }
